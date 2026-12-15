@@ -138,6 +138,7 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
   const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [copiedText, setCopiedText] = useState<boolean>(false);
   const isFormDirtyRef = useRef<boolean>(false);
+  const isCcDirtyRef = useRef<boolean>(false);
   const lastFormJobIdRef = useRef<string>('');
   const lastFormSigRef = useRef<string>('');
 
@@ -389,7 +390,10 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
   useEffect(() => {
     const jobChanged = lastFormJobIdRef.current !== currentJobId;
     const initSig = `${currentJobId}|${currentJobUpdatedAt}|${ocrRecordsJobId}|${activeRecords.length}|${currentMatchedName}|${currentMatchedEmail}|${resolvedDeptCc}`;
-    if (!jobChanged && (isFormDirtyRef.current || lastFormSigRef.current === initSig)) {
+    if (!jobChanged && isFormDirtyRef.current && isCcDirtyRef.current) {
+      return;
+    }
+    if (!jobChanged && lastFormSigRef.current === initSig) {
       return;
     }
 
@@ -397,6 +401,7 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
     lastFormSigRef.current = initSig;
     if (jobChanged) {
       isFormDirtyRef.current = false;
+      isCcDirtyRef.current = false;
     }
 
     let cancelled = false;
@@ -405,39 +410,43 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
       if (jobChanged) {
         setActionBanner(null);
       }
-      const detectedDefault =
-        currentDetectedRaw ||
-        aggregatedEntities.primaryTh ||
-        aggregatedEntities.primaryEn ||
-        '';
-      setAliasInput(detectedDefault);
+      if (jobChanged || !isFormDirtyRef.current) {
+        const detectedDefault =
+          currentDetectedRaw ||
+          aggregatedEntities.primaryTh ||
+          aggregatedEntities.primaryEn ||
+          '';
+        setAliasInput(detectedDefault);
 
-      const backendMatchedEntry = currentMatchedName
-        ? companies.find(
-            (c) =>
-              c.company_name === currentMatchedName || c.alternative_name === currentMatchedName
-          )
-        : undefined;
-      const autoEntry = backendMatchedEntry || jobAutoMatch.company || undefined;
+        const backendMatchedEntry = currentMatchedName
+          ? companies.find(
+              (c) =>
+                c.company_name === currentMatchedName || c.alternative_name === currentMatchedName
+            )
+          : undefined;
+        const autoEntry = backendMatchedEntry || jobAutoMatch.company || undefined;
 
-      setSelectedCanonical(autoEntry?.company_name || '');
+        setSelectedCanonical(autoEntry?.company_name || '');
 
-      const defaultCompany =
-        autoEntry?.company_name ||
-        currentMatchedName ||
-        aggregatedEntities.primaryTh ||
-        aggregatedEntities.primaryEn ||
-        currentDetectedRaw ||
-        '';
-      setApproveCompany(defaultCompany);
+        const defaultCompany =
+          autoEntry?.company_name ||
+          currentMatchedName ||
+          aggregatedEntities.primaryTh ||
+          aggregatedEntities.primaryEn ||
+          currentDetectedRaw ||
+          '';
+        setApproveCompany(defaultCompany);
 
-      setApproveEmail(
-        currentMatchedEmail || autoEntry?.email || aggregatedEntities.emails[0] || ''
-      );
-      setApproveCc(mergeCcLists([settings?.email_cc_default, resolvedDeptCc]));
-      setApprovePo(
-        currentPoNumber || aggregatedEntities.poNumbers[0] || currentJobFolder || ''
-      );
+        setApproveEmail(
+          currentMatchedEmail || autoEntry?.email || aggregatedEntities.emails[0] || ''
+        );
+        setApprovePo(
+          currentPoNumber || aggregatedEntities.poNumbers[0] || currentJobFolder || ''
+        );
+      }
+      if (jobChanged || !isCcDirtyRef.current) {
+        setApproveCc(mergeCcLists([settings?.email_cc_default, resolvedDeptCc]));
+      }
     });
     return () => {
       cancelled = true;
@@ -518,6 +527,7 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
     setActionBanner(null);
     invalidateJobPreviews(currentJob.id);
     isFormDirtyRef.current = false;
+    isCcDirtyRef.current = false;
     lastFormSigRef.current = '';
     try {
       await onRetryJob(currentJob.id);
@@ -551,6 +561,7 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
     setActionBanner(null);
     invalidateJobPreviews(currentJob.id);
     isFormDirtyRef.current = false;
+    isCcDirtyRef.current = false;
     lastFormSigRef.current = '';
     try {
       await api.deepScanJobWithVision(currentJob.id);
@@ -1482,7 +1493,7 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
                     type="text"
                     value={approveCc}
                     onChange={(e) => {
-                      isFormDirtyRef.current = true;
+                      isCcDirtyRef.current = true;
                       setApproveCc(e.target.value);
                     }}
                     placeholder="yuwanit.n@qtc-energy.com, manager@company.com"
@@ -1500,9 +1511,10 @@ export const OcrInspector: React.FC<OcrInspectorProps> = ({
                       {resolvedDeptCc && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setApproveCc((prev) => mergeCcLists([prev, resolvedDeptCc]))
-                          }
+                          onClick={() => {
+                            isCcDirtyRef.current = true;
+                            setApproveCc((prev) => mergeCcLists([prev, resolvedDeptCc]));
+                          }}
                           className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-200"
                         >
                           {tx(lang, '+ Add Dept CC', '+ เพิ่ม CC แผนก')}

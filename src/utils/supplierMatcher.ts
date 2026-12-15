@@ -25,11 +25,22 @@ export function normalizeDepartmentKey(raw?: string | null): { spaced: string; c
   if (!raw) return { spaced: '', compact: '' };
   const norm = raw
     .normalize('NFC')
+    .replace(/\u0E40\u0E40/g, '\u0E41')
     .replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '')
     .toLowerCase()
     .replace(/[.,:;/()[\]]/g, ' ');
   const tokens = norm.split(/\s+/).filter(Boolean);
   return { spaced: tokens.join(' '), compact: tokens.join('') };
+}
+
+function stripDepartmentPrefix(compact: string): string {
+  for (const prefix of ['แผนก', 'ฝ่าย', 'ส่วน']) {
+    if (compact.startsWith(prefix)) {
+      const rest = compact.slice(prefix.length);
+      if (rest.length >= 3) return rest;
+    }
+  }
+  return compact;
 }
 
 export function matchDepartmentCc(
@@ -59,6 +70,15 @@ export function matchDepartmentCc(
     let hit = sorted.find((d) => d.compact === candCompact)?.entry;
     if (!hit) {
       hit = sorted.find((d) => d.compact.length >= 4 && candCompact.includes(d.compact))?.entry;
+    }
+    if (!hit) {
+      const candCore = stripDepartmentPrefix(candCompact);
+      if (candCore.length >= 3) {
+        const coreHits = sorted.filter((d) => stripDepartmentPrefix(d.compact) === candCore);
+        if (coreHits.length === 1) {
+          hit = coreHits[0].entry;
+        }
+      }
     }
     if (hit) {
       if (!matchedNames.some((n) => n.toLowerCase() === hit!.department_name.toLowerCase())) {

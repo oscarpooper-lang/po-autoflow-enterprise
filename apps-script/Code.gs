@@ -1,5 +1,5 @@
 /**
- * PO AutoFlow Enterprise - Google Apps Script All-In-One Cloud Hub (v2.4.0)
+ * PO AutoFlow Enterprise - Google Apps Script All-In-One Cloud Hub (v2.5.0)
  *
  * Capabilities:
  * 1. Private Google Sheets Supplier Directory Reader (SpreadsheetApp + OAuth CSV fallback)
@@ -133,7 +133,7 @@ function doGet(e) {
   return ContentService.createTextOutput(JSON.stringify({
     status: "ok",
     service: "PO AutoFlow Enterprise Cloud Hub",
-    version: "2.4.0",
+    version: "2.5.0",
     authorized: authorized,
     capabilities: ["sheets_directory", "department_cc", "drive_storage", "gmail_delivery", "cloud_hub_auth"],
     timestamp: new Date().toISOString()
@@ -837,30 +837,38 @@ function buildDepartmentsResponse(values, tabUsed) {
   }
 
   const firstRow = values[0].map(h => String(h).trim());
-  const firstRowLow = firstRow.map(h => h.toLowerCase());
+  const firstRowLow = firstRow.map(h => h.replace(/\u0E40\u0E40/g, "\u0E41").toLowerCase());
   const hasHeaderKeyword = firstRowLow.some(h =>
-    h === "no." || h === "no" || h === "#" || h.includes("แผนก") ||
+    h === "no." || h === "no" || h === "#" || h === "ลำดับ" || h.includes("แผนก") ||
     h.includes("department") || h.includes("dept") || h.includes("email") || h.includes("อีเมล")
   );
 
+  let noCol = -1;
   let deptCol = -1;
   let emailCol = -1;
   let startRow = 0;
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const hasAnyEmailInCell = (cell) =>
+    String(cell || "")
+      .split(/[,;\s\n\r]+/)
+      .some(tok => emailRegex.test(tok.trim().replace(/^[<>"']+|[<>"']+$/g, "")));
 
   if (hasHeaderKeyword) {
+    noCol = firstRowLow.findIndex(h => h === "no." || h === "no" || h === "ลำดับ" || h === "id" || h === "#");
     deptCol = firstRowLow.findIndex(h =>
-      h.includes("แผนก") || h.includes("department") || h.includes("dept") || h.includes("section") || h.includes("division")
+      h.includes("แผนก") || h.includes("department") || h.includes("dept") || h.includes("section") || h.includes("division") || h === "name" || h === "ชื่อแผนก"
     );
     emailCol = firstRowLow.findIndex((h, idx) =>
-      idx !== deptCol && (h.includes("email") || h.includes("อีเมล") || h.includes("mail") || h === "cc")
+      idx !== deptCol && idx !== noCol && (h.includes("email") || h.includes("อีเมล") || h.includes("mail") || h === "cc")
     );
     if (deptCol < 0) deptCol = firstRowLow.length >= 3 ? 1 : 0;
     if (emailCol < 0) emailCol = firstRowLow.length >= 3 ? 2 : 1;
     startRow = 1;
   } else {
-    emailCol = firstRow.findIndex(h => Boolean(parseRecipientEmails(h)));
+    emailCol = firstRow.findIndex(h => hasAnyEmailInCell(h));
     if (emailCol < 0) emailCol = firstRow.length >= 3 ? 2 : 1;
-    deptCol = firstRow.findIndex((h, idx) => idx !== emailCol && !/^\d+$/.test(h) && h.length > 0);
+    noCol = firstRow.findIndex((h, idx) => idx !== emailCol && /^\d+$/.test(h));
+    deptCol = firstRow.findIndex((h, idx) => idx !== emailCol && idx !== noCol && !/^\d+$/.test(h) && h.length > 0);
     if (deptCol < 0) deptCol = firstRow.length >= 3 ? 1 : 0;
     startRow = 0;
   }
@@ -870,22 +878,21 @@ function buildDepartmentsResponse(values, tabUsed) {
   for (let r = startRow; r < values.length; r++) {
     const row = values[r];
     if (!row || row.length === 0) continue;
-    const deptName = String(row[deptCol] || "").replace(/\s+/g, " ").trim();
-    const rawEmail = String(row[emailCol] || "").trim();
-    if (!deptName || !rawEmail) continue;
+    const deptName = String(row[deptCol] || "").replace(/\u0E40\u0E40/g, "\u0E41").replace(/\s+/g, " ").trim();
+    if (!deptName) continue;
 
-    // Split multiple comma/semicolon/newline emails cleanly
+    // Collect EVERY email across ALL columns in that row (supports single comma-separated cell OR multiple email columns)
     const cleanEmailTokens = [];
-    const rawParts = rawEmail.split(/[,;\n\r]+/);
-    for (let p = 0; p < rawParts.length; p++) {
-      const part = rawParts[p].trim();
-      const valid = parseRecipientEmails(part);
-      if (valid) {
-        const singles = valid.split(",");
-        for (let s = 0; s < singles.length; s++) {
-          const single = singles[s].trim();
-          if (single && cleanEmailTokens.indexOf(single) < 0) {
-            cleanEmailTokens.push(single);
+    for (let c = 0; c < row.length; c++) {
+      if (c === deptCol || c === noCol) continue;
+      const cellText = String(row[c] || "").trim();
+      if (!cellText || cellText.indexOf("@") < 0) continue;
+      const rawParts = cellText.split(/[,;\s\n\r]+/);
+      for (let p = 0; p < rawParts.length; p++) {
+        const candidate = rawParts[p].trim().replace(/^[<>"']+|[<>"']+$/g, "");
+        if (candidate && emailRegex.test(candidate)) {
+          if (!cleanEmailTokens.some(x => x.toLowerCase() === candidate.toLowerCase())) {
+            cleanEmailTokens.push(candidate);
           }
         }
       }

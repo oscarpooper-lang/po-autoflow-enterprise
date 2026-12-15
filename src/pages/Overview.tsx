@@ -136,6 +136,7 @@ export const Overview: React.FC<OverviewProps> = ({
     null
   );
   const isFormDirtyRef = useRef(false);
+  const isCcDirtyRef = useRef(false);
   const lastFormJobIdRef = useRef('');
   const lastFormSigRef = useRef('');
 
@@ -344,7 +345,10 @@ export const Overview: React.FC<OverviewProps> = ({
   useEffect(() => {
     const jobChanged = lastFormJobIdRef.current !== activeJobId;
     const initSig = `${activeJobId}|${activeJobUpdatedAt}|${ocrRecordsJobId}|${activeRecords.length}|${activeJobCompany}|${activeJobEmail}|${resolvedDeptCc}`;
-    if (!jobChanged && (isFormDirtyRef.current || lastFormSigRef.current === initSig)) {
+    if (!jobChanged && isFormDirtyRef.current && isCcDirtyRef.current) {
+      return;
+    }
+    if (!jobChanged && lastFormSigRef.current === initSig) {
       return;
     }
 
@@ -352,6 +356,7 @@ export const Overview: React.FC<OverviewProps> = ({
     lastFormSigRef.current = initSig;
     if (jobChanged) {
       isFormDirtyRef.current = false;
+      isCcDirtyRef.current = false;
     }
 
     let cancelled = false;
@@ -360,23 +365,27 @@ export const Overview: React.FC<OverviewProps> = ({
       if (jobChanged) {
         setActionMsg(null);
       }
-      const matchedComp =
-        companies.find(
-          (c) =>
-            Boolean(activeJobCompany) &&
-            (c.company_name === activeJobCompany || c.alternative_name === activeJobCompany)
-        ) || jobAutoMatch.company;
-      const defaultComp =
-        matchedComp?.company_name ||
-        activeJobCompany ||
-        predictions.primaryTh ||
-        predictions.primaryEn ||
-        activeJobDetected ||
-        '';
-      setApproveCompany(defaultComp);
-      setApproveEmail(activeJobEmail || matchedComp?.email || predictions.emails[0] || '');
-      setApproveCc(mergeCcLists([settings?.email_cc_default, resolvedDeptCc]));
-      setApprovePo(activeJobPo || predictions.poNums[0] || activeJobFolder || '');
+      if (jobChanged || !isFormDirtyRef.current) {
+        const matchedComp =
+          companies.find(
+            (c) =>
+              Boolean(activeJobCompany) &&
+              (c.company_name === activeJobCompany || c.alternative_name === activeJobCompany)
+          ) || jobAutoMatch.company;
+        const defaultComp =
+          matchedComp?.company_name ||
+          activeJobCompany ||
+          predictions.primaryTh ||
+          predictions.primaryEn ||
+          activeJobDetected ||
+          '';
+        setApproveCompany(defaultComp);
+        setApproveEmail(activeJobEmail || matchedComp?.email || predictions.emails[0] || '');
+        setApprovePo(activeJobPo || predictions.poNums[0] || activeJobFolder || '');
+      }
+      if (jobChanged || !isCcDirtyRef.current) {
+        setApproveCc(mergeCcLists([settings?.email_cc_default, resolvedDeptCc]));
+      }
     });
     return () => {
       cancelled = true;
@@ -560,6 +569,7 @@ export const Overview: React.FC<OverviewProps> = ({
     setActionMsg(null);
     invalidateJobPreviews(activeJob.id);
     isFormDirtyRef.current = false;
+    isCcDirtyRef.current = false;
     lastFormSigRef.current = '';
     try {
       await onRetryJob(activeJob.id);
@@ -583,6 +593,7 @@ export const Overview: React.FC<OverviewProps> = ({
     setActionMsg(null);
     invalidateJobPreviews(activeJob.id);
     isFormDirtyRef.current = false;
+    isCcDirtyRef.current = false;
     lastFormSigRef.current = '';
     try {
       await api.deepScanJobWithVision(activeJob.id);
@@ -1238,7 +1249,7 @@ export const Overview: React.FC<OverviewProps> = ({
                       type="text"
                       value={approveCc}
                       onChange={(e) => {
-                        isFormDirtyRef.current = true;
+                        isCcDirtyRef.current = true;
                         setApproveCc(e.target.value);
                       }}
                       placeholder="yuwanit.n@qtc-energy.com, manager@company.com"
@@ -1256,9 +1267,10 @@ export const Overview: React.FC<OverviewProps> = ({
                         {resolvedDeptCc && (
                           <button
                             type="button"
-                            onClick={() =>
-                              setApproveCc((prev) => mergeCcLists([prev, resolvedDeptCc]))
-                            }
+                            onClick={() => {
+                              isCcDirtyRef.current = true;
+                              setApproveCc((prev) => mergeCcLists([prev, resolvedDeptCc]));
+                            }}
                             className="px-2 py-0.5 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-200"
                           >
                             {tx(lang, '+ Add Dept CC', '+ เพิ่ม CC แผนก')}

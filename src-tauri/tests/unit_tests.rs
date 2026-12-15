@@ -1275,3 +1275,73 @@ fn test_ai_harness_greeting_and_anti_substring_noise_guards() {
     assert_eq!(followup.matched_jobs.len(), 1);
     assert_eq!(followup.matched_jobs[0].po_number.as_deref(), Some("PO-26004156"));
 }
+
+#[test]
+fn test_department_cc_multi_column_row_and_thai_variant_matching() {
+    // Department sheet where a single row puts emails across multiple columns (Col C, Col D, Col E)
+    // AND includes double-Sara-E ("เเผนก") + extra notes column.
+    let matrix = vec![
+        vec![
+            "No.".to_string(),
+            "แผนก".to_string(),
+            "Email 1".to_string(),
+            "Email 2".to_string(),
+            "".to_string(),
+        ],
+        vec![
+            "15".to_string(),
+            "เเผนกประกันคุณภาพ".to_string(),
+            "qa.lead@qtc-energy.com".to_string(),
+            "panicha.y@qtc-energy.com; qa.mgr@qtc-energy.com".to_string(),
+            "QA.LEAD@QTC-ENERGY.COM".to_string(),
+        ],
+        vec![
+            "11".to_string(),
+            "แผนก MIS".to_string(),
+            "mis1@qtc-energy.com".to_string(),
+            "mis2@qtc-energy.com".to_string(),
+            "internal IT".to_string(),
+        ],
+    ];
+
+    let depts = app_lib::google::sheets::SheetsClient::parse_department_matrix(matrix).unwrap();
+    assert_eq!(depts.len(), 2);
+
+    let qa = depts.iter().find(|d| d.department_name == "แผนกประกันคุณภาพ").unwrap();
+    assert_eq!(
+        qa.emails,
+        "qa.lead@qtc-energy.com, panicha.y@qtc-energy.com, qa.mgr@qtc-energy.com"
+    );
+
+    let mis = depts.iter().find(|d| d.department_name == "แผนก MIS").unwrap();
+    assert_eq!(mis.emails, "mis1@qtc-energy.com, mis2@qtc-energy.com");
+
+    // Candidate extracted with standard แผนก matches normalized row & merges with default CC
+    let (qa_name, qa_cc) =
+        CompanyMatcher::match_department_cc(&["แผนกประกันคุณภาพ".to_string()], &depts);
+    assert_eq!(qa_name.as_deref(), Some("แผนกประกันคุณภาพ"));
+    assert_eq!(
+        qa_cc,
+        "qa.lead@qtc-energy.com, panicha.y@qtc-energy.com, qa.mgr@qtc-energy.com"
+    );
+
+    // Candidate without prefix ("ประกันคุณภาพ" or "MIS") matches unambiguously via Pass 2b
+    let (short_qa_name, _) =
+        CompanyMatcher::match_department_cc(&["ประกันคุณภาพ".to_string()], &depts);
+    assert_eq!(short_qa_name.as_deref(), Some("แผนกประกันคุณภาพ"));
+
+    let (short_mis_name, short_mis_cc) =
+        CompanyMatcher::match_department_cc(&["MIS".to_string()], &depts);
+    assert_eq!(short_mis_name.as_deref(), Some("แผนก MIS"));
+    assert_eq!(short_mis_cc, "mis1@qtc-energy.com, mis2@qtc-energy.com");
+
+    // Default CC + Department Auto-CC combine and deduplicate cleanly
+    let final_cc = EmailDeliveryClient::merge_cc_lists(&[
+        "default.buyer@qtc-energy.com, qa.lead@qtc-energy.com",
+        &qa_cc,
+    ]);
+    assert_eq!(
+        final_cc,
+        "default.buyer@qtc-energy.com, qa.lead@qtc-energy.com, panicha.y@qtc-energy.com, qa.mgr@qtc-energy.com"
+    );
+}

@@ -841,7 +841,7 @@ impl SheetsClient {
                                             } else {
                                                 Some(DepartmentCcEntry {
                                                     id: format!("dept_gas_{}", idx + 1),
-                                                    department_name: item.department_name.trim().to_string(),
+                                                    department_name: crate::matching::thai_normalizer::ThaiNormalizer::normalize_unicode(item.department_name.trim()),
                                                     emails,
                                                     synced_at: now.clone(),
                                                 })
@@ -850,6 +850,8 @@ impl SheetsClient {
                                         .collect();
                                     return Ok(list);
                                 }
+                            } else {
+                                last_err = "Apps Script Cloud Hub response did not include 'departments' (redeploy Code.gs to latest version).".to_string();
                             }
                         } else if let Some(err) = parsed.error {
                             if err.to_lowercase().contains("unauthorized") {
@@ -872,26 +874,31 @@ impl SheetsClient {
                 if let Ok(text) = resp.text().await {
                     if let Ok(parsed) = serde_json::from_str::<GasDepartmentsResponse>(&text) {
                         if parsed.status == "ok" {
-                            let items = parsed.departments.unwrap_or_default();
-                            let now = chrono::Utc::now().to_rfc3339();
-                            let list = items
-                                .into_iter()
-                                .enumerate()
-                                .filter_map(|(idx, item)| {
-                                    let emails = crate::email::EmailDeliveryClient::merge_cc_lists(&[&item.emails]);
-                                    if item.department_name.trim().is_empty() || emails.is_empty() {
-                                        None
-                                    } else {
-                                        Some(DepartmentCcEntry {
-                                            id: format!("dept_gas_{}", idx + 1),
-                                            department_name: item.department_name.trim().to_string(),
-                                            emails,
-                                            synced_at: now.clone(),
+                            if let Some(items) = parsed.departments {
+                                if !items.is_empty() || parsed.tab_missing.unwrap_or(false) {
+                                    let now = chrono::Utc::now().to_rfc3339();
+                                    let list = items
+                                        .into_iter()
+                                        .enumerate()
+                                        .filter_map(|(idx, item)| {
+                                            let emails = crate::email::EmailDeliveryClient::merge_cc_lists(&[&item.emails]);
+                                            if item.department_name.trim().is_empty() || emails.is_empty() {
+                                                None
+                                            } else {
+                                                Some(DepartmentCcEntry {
+                                                    id: format!("dept_gas_{}", idx + 1),
+                                                    department_name: crate::matching::thai_normalizer::ThaiNormalizer::normalize_unicode(item.department_name.trim()),
+                                                    emails,
+                                                    synced_at: now.clone(),
+                                                })
+                                            }
                                         })
-                                    }
-                                })
-                                .collect();
-                            return Ok(list);
+                                        .collect();
+                                    return Ok(list);
+                                }
+                            } else {
+                                last_err = "Apps Script Cloud Hub response did not include 'departments' (redeploy Code.gs to latest version).".to_string();
+                            }
                         } else if let Some(err) = parsed.error {
                             if err.to_lowercase().contains("unauthorized") {
                                 last_err = err;
@@ -965,7 +972,8 @@ impl SheetsClient {
         Self::parse_department_matrix(rows)
     }
 
-    /// Parses a Department -> Email mapping sheet (supports `No. | แผนก | Email`, merging duplicate departments).
+    /// Parses a Department -> Email mapping sheet (supports `No. | แผนก | Email | ...`,
+    /// collecting ALL emails across every column in each matched department row and merging duplicate departments).
     pub fn parse_department_matrix(matrix: Vec<Vec<String>>) -> Result<Vec<DepartmentCcEntry>, SheetsError> {
         if matrix.is_empty() {
             return Ok(Vec::new());
@@ -973,39 +981,47 @@ impl SheetsClient {
         let first_row = &matrix[0];
         let has_header = find_header_col(
             first_row,
-            &["แผนก", "department", "dept", "email", "อีเมล", "no.", "no", "#"],
+            &["แผนก", "เเผนก", "department", "dept", "email", "อีเมล", "no.", "no", "ลำดับ", "#"],
         )
         .is_some();
 
-        let (dept_idx, email_idx, start_row) = if has_header {
+        let (no_idx, dept_idx, start_row) = if has_header {
+            let n_idx = find_header_col_excluding(
+                first_row,
+                &["no.", "no", "ลำดับ", "id", "#"],
+                &[],
+            );
             let d_idx = find_header_col_excluding(
                 first_row,
-                &["แผนก", "department", "dept", "section", "division"],
+                &["แผนก", "เเผนก", "department", "dept", "section", "division", "ชื่อแผนก"],
                 &[],
             )
             .unwrap_or(if first_row.len() >= 3 { 1 } else { 0 });
-            let e_idx = find_header_col_excluding(
-                first_row,
-                &["email", "อีเมล", "e-mail", "mail", "cc"],
-                &[d_idx],
-            )
-            .unwrap_or(if first_row.len() >= 3 { 2 } else { 1 });
-            (d_idx, e_idx, 1usize)
+            (n_idx, d_idx, 1usize)
         } else {
-            let e_idx = first_row
+            let first_email_idx = first_row
                 .iter()
                 .position(|c| c.contains('@'))
                 .unwrap_or(if first_row.len() >= 3 { 2 } else { 1 });
+            let n_idx = first_row
+                .iter()
+                .enumerate()
+                .position(|(idx, c)| {
+                    idx != first_email_idx
+                        && !c.trim().is_empty()
+                        && c.trim().chars().all(|ch| ch.is_ascii_digit())
+                });
             let d_idx = first_row
                 .iter()
                 .enumerate()
                 .position(|(idx, c)| {
-                    idx != e_idx
+                    idx != first_email_idx
+                        && Some(idx) != n_idx
                         && !c.trim().is_empty()
                         && !c.trim().chars().all(|ch| ch.is_ascii_digit())
                 })
                 .unwrap_or(if first_row.len() >= 3 { 1 } else { 0 });
-            (d_idx, e_idx, 0usize)
+            (n_idx, d_idx, 0usize)
         };
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -1014,16 +1030,31 @@ impl SheetsClient {
             std::collections::HashMap::new();
 
         for row in matrix.iter().skip(start_row) {
-            let dept_name = row.get(dept_idx).map(|s| s.trim()).unwrap_or("");
-            let raw_email = row.get(email_idx).map(|s| s.trim()).unwrap_or("");
-            if dept_name.is_empty() || raw_email.is_empty() {
+            let raw_dept = row.get(dept_idx).map(|s| s.trim()).unwrap_or("");
+            let dept_name = crate::matching::thai_normalizer::ThaiNormalizer::normalize_unicode(raw_dept);
+            if dept_name.is_empty() {
                 continue;
             }
-            let normalized_email = crate::email::EmailDeliveryClient::merge_cc_lists(&[raw_email]);
+            let row_cells: Vec<&str> = row
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cell)| {
+                    if idx == dept_idx || Some(idx) == no_idx {
+                        None
+                    } else {
+                        let t = cell.trim();
+                        if t.contains('@') { Some(t) } else { None }
+                    }
+                })
+                .collect();
+            if row_cells.is_empty() {
+                continue;
+            }
+            let normalized_email = crate::email::EmailDeliveryClient::merge_cc_lists(&row_cells);
             if normalized_email.is_empty() {
                 continue;
             }
-            let (_, key) = crate::matching::CompanyMatcher::normalize_department_key(dept_name);
+            let (_, key) = crate::matching::CompanyMatcher::normalize_department_key(&dept_name);
             if key.is_empty() {
                 continue;
             }
@@ -1031,7 +1062,7 @@ impl SheetsClient {
                 .entry(key.clone())
                 .or_insert_with(|| {
                     merged_order.push(key.clone());
-                    (dept_name.to_string(), Vec::new())
+                    (dept_name.clone(), Vec::new())
                 });
             entry.1.push(normalized_email);
         }

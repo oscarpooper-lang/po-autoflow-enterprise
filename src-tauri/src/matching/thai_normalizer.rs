@@ -41,6 +41,8 @@ impl ThaiNormalizer {
         // Replace Nikhahit + Sara Aa (U+0E4D + U+0E32) and redundant Sara Am+Aa (U+0E33 + U+0E32) with Sara Am (U+0E33)
         let mut s = repaired.replace("\u{0E4D}\u{0E32}", "\u{0E33}");
         s = s.replace("\u{0E33}\u{0E32}", "\u{0E33}");
+        // Unify double Sara E typed/OCR'd in place of Sara Ae (e.g. "เเผนก" -> "แผนก")
+        s = s.replace("\u{0E40}\u{0E40}", "\u{0E41}");
 
         // Fix GDI/Word PDF broken space + Sara Aa in common Thai words
         let broken_sara_am = [

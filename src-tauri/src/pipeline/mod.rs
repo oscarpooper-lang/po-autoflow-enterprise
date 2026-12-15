@@ -15,6 +15,35 @@ use crate::ocr::OcrManager;
 use crate::security::SecurityManager;
 use crate::watcher::stability::FileStabilityChecker;
 
+async fn fetch_departments_fallback(
+    sheets_client: &crate::google::sheets::SheetsClient,
+    mut settings: AppSettings,
+) -> Option<Vec<DepartmentCcEntry>> {
+    let tab = if settings.google_sheets_dept_tab_name.trim().is_empty() {
+        "Department".to_string()
+    } else {
+        settings.google_sheets_dept_tab_name.trim().to_string()
+    };
+    let mut token_opt = None;
+    if let Some(ref mut acct) = settings.google_account {
+        if let Ok(tok) = crate::google::auth::GoogleAuthManager::get_valid_access_token_with_gas(
+            acct,
+            &settings.google_oauth_client_id,
+            &settings.google_oauth_client_secret,
+            &settings.gas_webhook_url,
+            &settings.gas_auth_secret,
+        )
+        .await
+        {
+            token_opt = Some(tok);
+        }
+    }
+    sheets_client
+        .fetch_departments(&settings.google_sheets_id, &tab, token_opt.as_deref())
+        .await
+        .ok()
+}
+
 #[derive(Clone)]
 pub struct PipelineCoordinator {
     db: Database,
@@ -205,7 +234,7 @@ impl PipelineCoordinator {
 
         self.db.sync_companies_cache(&entries).map_err(|e| e.to_string())?;
 
-        // Also sync Department -> Auto-CC mappings from the optional Department tab (best-effort)
+        // Also sync Department -> Auto-CC mappings from the optional Department tab (with OAuth/CSV fallback)
         let dept_entries = if !settings.gas_webhook_url.trim().is_empty() {
             match self
                 .sheets_client
@@ -219,31 +248,12 @@ impl PipelineCoordinator {
             {
                 Ok(list) => Some(list),
                 Err(e) => {
-                    warn!("GAS department CC sync notice: {}", e);
-                    None
+                    warn!("GAS department CC sync failed ({}), trying OAuth/direct CSV fallback", e);
+                    fetch_departments_fallback(&self.sheets_client, settings.clone()).await
                 }
             }
         } else if !settings.google_sheets_dept_tab_name.trim().is_empty() {
-            let mut token_opt = None;
-            if let Some(ref mut acct) = settings.google_account {
-                if let Ok(tok) = crate::google::auth::GoogleAuthManager::get_valid_access_token(
-                    acct,
-                    &settings.google_oauth_client_id,
-                    &settings.google_oauth_client_secret,
-                )
-                .await
-                {
-                    token_opt = Some(tok);
-                }
-            }
-            self.sheets_client
-                .fetch_departments(
-                    &settings.google_sheets_id,
-                    &settings.google_sheets_dept_tab_name,
-                    token_opt.as_deref(),
-                )
-                .await
-                .ok()
+            fetch_departments_fallback(&self.sheets_client, settings.clone()).await
         } else {
             None
         };
@@ -685,10 +695,14 @@ impl PipelineCoordinator {
             };
 
         let mut directory = self.db.get_companies_cache().unwrap_or_default();
-        if directory.is_empty() {
-            info!("Local company directory cache is empty; auto-syncing from Google Sheets...");
+        let mut dept_directory = self.db.get_department_cc_cache().unwrap_or_default();
+        if (directory.is_empty() || dept_directory.is_empty()) && !settings.google_sheets_id.trim().is_empty() {
+            info!("Local Google Sheets cache is incomplete; auto-syncing directory and Department CCs...");
             match self.sync_directory_from_google().await {
-                Ok(fresh) => directory = fresh,
+                Ok(fresh) => {
+                    directory = fresh;
+                    dept_directory = self.db.get_department_cc_cache().unwrap_or_default();
+                }
                 Err(e) => warn!("Auto-sync from Google Sheets skipped: {}", e),
             }
         }
@@ -754,7 +768,28 @@ impl PipelineCoordinator {
         }
 
         // Match extracted requesting department (e.g. "แผนก / Dept. -> ฝ่ายขายในประเทศ") against Sheet Department CC cache
-        let dept_directory = self.db.get_department_cc_cache().unwrap_or_default();
+        let (matched_dept, dept_cc_emails) = if !primary_digital_po_depts.is_empty() {
+            let res = CompanyMatcher::match_department_cc(&primary_digital_po_depts, &dept_directory);
+            if res.0.is_some() || (primary_po_ocr_depts.is_empty() && supporting_doc_depts.is_empty()) {
+                res
+            } else {
+                let ocr_res = CompanyMatcher::match_department_cc(&primary_po_ocr_depts, &dept_directory);
+                if ocr_res.0.is_some() {
+                    ocr_res
+                } else {
+                    CompanyMatcher::match_department_cc(&supporting_doc_depts, &dept_directory)
+                }
+            }
+        } else if !primary_po_ocr_depts.is_empty() {
+            let res = CompanyMatcher::match_department_cc(&primary_po_ocr_depts, &dept_directory);
+            if res.0.is_some() || supporting_doc_depts.is_empty() {
+                res
+            } else {
+                CompanyMatcher::match_department_cc(&supporting_doc_depts, &dept_directory)
+            }
+        } else {
+            CompanyMatcher::match_department_cc(&supporting_doc_depts, &dept_directory)
+        };
         let dept_candidates: Vec<String> = if !primary_digital_po_depts.is_empty() {
             primary_digital_po_depts.clone()
         } else if !primary_po_ocr_depts.is_empty() {
@@ -762,8 +797,6 @@ impl PipelineCoordinator {
         } else {
             supporting_doc_depts.clone()
         };
-        let (matched_dept, dept_cc_emails) =
-            CompanyMatcher::match_department_cc(&dept_candidates, &dept_directory);
         if let Some(ref dept_name) = matched_dept {
             self.ocr_manager.push_log(format!(
                 "[dept-cc] PO {} matched requesting department '{}' -> Auto-CC: {}",

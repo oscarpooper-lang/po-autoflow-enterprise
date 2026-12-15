@@ -161,8 +161,8 @@ impl EmailDeliveryClient {
     pub fn merge_cc_lists(parts: &[&str]) -> String {
         let mut out: Vec<String> = Vec::new();
         for raw in parts {
-            for token in raw.split([',', ';', '\n', '\r']) {
-                let trimmed = token.trim();
+            for token in raw.split(|c: char| matches!(c, ',' | ';' | '\n' | '\r' | '\t' | ' ')) {
+                let trimmed = token.trim().trim_matches(|c| matches!(c, '<' | '>' | '"' | '\''));
                 if Self::is_valid_single_email(trimmed)
                     && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
                 {

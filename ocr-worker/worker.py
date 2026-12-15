@@ -181,7 +181,7 @@ def query_local_vision_model(
         "Read ONLY text visibly printed on this image. Never guess or invent an email, company name, or number; "
         "if a field is not visibly printed, leave it as empty string \"\". "
         "Do not output <think> reasoning or extra text. Return ONLY valid JSON with these exact keys: "
-        '{"supplier_th": "", "supplier_en": "", "po_number": "", "tax_id": "", "email": ""}.'
+        '{"supplier_th": "", "supplier_en": "", "po_number": "", "tax_id": "", "email": "", "department": ""}.'
     )
 
     try:
@@ -582,6 +582,8 @@ def repair_thai_encoding(text: str) -> str:
     repaired = repaired.replace("\u0E4D\u0E32", "\u0E33")
     repaired = re.sub(r"([\u0E48-\u0E4B])\s*\u0E4D\s*\u0E32", "\\1\u0E33", repaired)
     repaired = repaired.replace("\u0E33\u0E32", "\u0E33")
+    # Fix double Sara E typed/OCR'd in place of Sara Ae (e.g. "เเผนก" -> "แผนก")
+    repaired = repaired.replace("\u0E40\u0E40", "\u0E41")
 
     # Fix broken space + Sara Aa in Thai words (preserve real non-Thai spaces)
     for pattern, repl in BROKEN_SARA_AM_WORDS:
@@ -1429,36 +1431,53 @@ class Preprocessor:
 
 
 def extract_native_pdf_text(pdf_path: str) -> List[Dict[str, Any]]:
-    """Extract native digital text, repair AX2012/GDI Thai encoding, and order blocks spatially."""
+    """Extract native digital text per visual line, repair AX2012/GDI Thai encoding, and order spatially."""
     results = []
     doc = fitz.open(pdf_path)
     try:
         for page_idx in range(len(doc)):
             page = doc[page_idx]
-            text_blocks = page.get_text("blocks")
             ox = float(page.rect.x0)
             oy = float(page.rect.y0)
             pw = float(page.rect.width) or 1.0
             ph = float(page.rect.height) or 1.0
 
-            valid_blocks = []
-            for b in text_blocks:
-                # b: (x0, y0, x1, y1, text, block_no, block_type)
-                if len(b) >= 5 and b[4] and b[4].strip():
-                    repaired_block_text = repair_thai_encoding(b[4].strip())
-                    bx0 = max(0.0, min(pw, float(b[0]) - ox))
-                    by0 = max(0.0, min(ph, float(b[1]) - oy))
-                    bx1 = max(0.0, min(pw, float(b[2]) - ox))
-                    by1 = max(0.0, min(ph, float(b[3]) - oy))
-                    valid_blocks.append((bx0, by0, bx1, by1, repaired_block_text))
+            valid_items = []
+            page_dict = page.get_text("dict")
+            for b in page_dict.get("blocks", []):
+                if b.get("type", 0) != 0:
+                    continue
+                for ln in b.get("lines", []):
+                    raw_line = "".join(str(sp.get("text") or "") for sp in ln.get("spans", []))
+                    repaired_line = repair_thai_encoding(raw_line).strip()
+                    if not repaired_line:
+                        continue
+                    bbox = ln.get("bbox") or b.get("bbox")
+                    if not bbox or len(bbox) < 4:
+                        continue
+                    bx0 = max(0.0, min(pw, float(bbox[0]) - ox))
+                    by0 = max(0.0, min(ph, float(bbox[1]) - oy))
+                    bx1 = max(0.0, min(pw, float(bbox[2]) - ox))
+                    by1 = max(0.0, min(ph, float(bbox[3]) - oy))
+                    valid_items.append((bx0, by0, bx1, by1, repaired_line))
 
-            # Sort blocks top-to-bottom (6pt row bucket), left-to-right for true reading order
-            valid_blocks.sort(key=lambda blk: (round(blk[1] / 6.0), blk[0]))
+            if not valid_items:
+                for b in page.get_text("blocks"):
+                    if len(b) >= 5 and b[4] and b[4].strip():
+                        repaired_block_text = repair_thai_encoding(b[4].strip())
+                        bx0 = max(0.0, min(pw, float(b[0]) - ox))
+                        by0 = max(0.0, min(ph, float(b[1]) - oy))
+                        bx1 = max(0.0, min(pw, float(b[2]) - ox))
+                        by1 = max(0.0, min(ph, float(b[3]) - oy))
+                        valid_items.append((bx0, by0, bx1, by1, repaired_block_text))
+
+            # Sort lines top-to-bottom (4pt row bucket), left-to-right for true reading order
+            valid_items.sort(key=lambda blk: (round(blk[1] / 4.0), blk[0]))
 
             boxes = []
             ordered_text_parts = []
             space_meta = [round(pw, 2), round(ph, 2)]
-            for x0, y0, x1, y1, block_text in valid_blocks:
+            for x0, y0, x1, y1, block_text in valid_items:
                 ordered_text_parts.append(block_text)
                 boxes.append({
                     "box": [[round(x0, 2), round(y0, 2)], [round(x1, 2), round(y0, 2)], [round(x1, 2), round(y1, 2)], [round(x0, 2), round(y1, 2)]],
@@ -1542,19 +1561,81 @@ def _find_right_adjacent_box(label_box: Dict[str, Any], all_boxes: List[Dict[str
     return best_val
 
 
-def _find_below_adjacent_box(label_box: Dict[str, Any], all_boxes: List[Dict[str, Any]]) -> Optional[str]:
-    """Finds the table cell box positioned directly below a column header (e.g. 'แผนก / Dept.')."""
+_DEPT_HEADER_TOKENS = {
+    "dept", "dept.", "department", "แผนก", "แผนก / dept", "แผนก/dept",
+    "แผนก / dept.", "แผนก/dept.", "department / แผนก",
+}
+
+_DEPT_STOP_OR_NON_VALUE_TOKENS = {
+    "dept", "dept.", "department", "แผนก", "section", "division",
+    "planned", "order", "planned order", "no", "no.", "item no", "item no.",
+    "description", "รายละเอียด", "due date", "กำหนดส่ง", "unit", "หน่วย",
+    "qty", "quantity", "จำนวน", "unit price", "ราคา/หน่วย", "dis. amount", "ส่วนลด",
+    "amount", "จำนวนเงิน", "date", "วันที่", "page", "n/a", "-", "--",
+    "total", "vat", "grand total", "remark", "หมายเหตุ", "รวมเงิน",
+}
+
+
+def _is_table_header_row_box(label_box: Dict[str, Any], all_boxes: List[Dict[str, Any]]) -> bool:
+    """Returns True if another table column header shares the same horizontal band as `label_box`."""
     rect_a = _box_rect(label_box)
     if not rect_a:
-        return None
+        return False
+    _, ay0, _, ay1 = rect_a
+    ay_mid = (ay0 + ay1) / 2.0
+    line_h = max(ay1 - ay0, 12.0)
+    tol_y = max(18.0, line_h * 1.4)
+    header_keywords = (
+        "planned", "order", "amount", "qty", "unit", "due date",
+        "description", "item no", "จำนวน", "ราคา", "รายละเอียด", "ลำดับ", "กำหนดส่ง",
+    )
+    for other in all_boxes:
+        if other is label_box:
+            continue
+        rect_b = _box_rect(other)
+        if not rect_b:
+            continue
+        _, by0, _, by1 = rect_b
+        by_mid = (by0 + by1) / 2.0
+        if abs(ay_mid - by_mid) <= tol_y:
+            txt_low = re.sub(r"\s+", " ", str(other.get("text") or "")).strip().lower()
+            if any(k == txt_low or k in txt_low for k in header_keywords):
+                return True
+    return False
+
+
+def _find_column_values_below(label_box: Dict[str, Any], all_boxes: List[Dict[str, Any]]) -> List[str]:
+    """Finds all cell values aligned underneath a column header (e.g. 'แผนก' / 'Dept.')."""
+    rect_a = _box_rect(label_box)
+    if not rect_a:
+        return []
     ax0, ay0, ax1, ay1 = rect_a
     ax_mid = (ax0 + ax1) / 2.0
     a_width = max(ax1 - ax0, 20.0)
-    line_h = max(ay1 - ay0, 14.0)
-    max_dy = max(65.0, line_h * 4.5)
+    line_h = max(ay1 - ay0, 12.0)
 
-    best_val = None
-    best_dy = 1e9
+    # Estimate page bounds from all boxes so threshold works identically on 72pt PDFs and 400 DPI images
+    max_y = 842.0
+    for b in all_boxes:
+        rb = _box_rect(b)
+        if rb and rb[3] > max_y:
+            max_y = rb[3]
+    max_dy = max(220.0, line_h * 18.0, max_y * 0.35)
+
+    # Determine table footer y-cutoff (Remark / รวมเงิน / Grand Total / Terms) so footer lines never bleed in
+    footer_y = 1e9
+    for other in all_boxes:
+        rb = _box_rect(other)
+        if not rb or rb[1] <= ay1:
+            continue
+        txt_low = re.sub(r"\s+", " ", str(other.get("text") or "")).strip().lower()
+        if any(
+            txt_low.startswith(f_kw)
+            for f_kw in ("remark", "หมายเหตุ", "รวมเงิน", "รวมเป็นเงิน", "ภาษีมูลค่าเพิ่ม", "approve by", "checked (", "issue by")
+        ):
+            footer_y = min(footer_y, rb[1])
+
+    candidates: List[tuple] = []
     for other in all_boxes:
         if other is label_box:
             continue
@@ -1563,21 +1644,41 @@ def _find_below_adjacent_box(label_box: Dict[str, Any], all_boxes: List[Dict[str
             continue
         bx0, by0, bx1, by1 = rect_b
         dy = by0 - ay1
-        if dy < -4.0 or dy > max_dy:
+        if dy < -2.0 or dy > max_dy or by0 >= footer_y:
             continue
+
         bx_mid = (bx0 + bx1) / 2.0
         horiz_overlap = min(ax1, bx1) - max(ax0, bx0)
-        if horiz_overlap >= 4.0 or abs(bx_mid - ax_mid) <= max(60.0, a_width * 0.9):
-            cand = re.sub(r"\s+", " ", other.get("text", "")).strip()
-            if not cand:
-                continue
-            cand_low = cand.lower().strip(":.")
-            if cand_low in ("dept", "dept.", "department", "แผนก"):
-                continue
-            if dy < best_dy:
-                best_dy = dy
-                best_val = cand
-    return best_val
+        # Strict column alignment: either direct box overlap (with small 6pt pad) or centered closely on header X
+        col_aligned = (horiz_overlap >= -6.0) or (abs(bx_mid - ax_mid) <= max(28.0, a_width * 1.3))
+        if not col_aligned:
+            continue
+
+        cand = re.sub(r"\s+", " ", str(other.get("text") or "")).strip()
+        if not cand:
+            continue
+        cand_low = cand.lower().strip(":.")
+        if cand_low in _DEPT_STOP_OR_NON_VALUE_TOKENS:
+            continue
+        # Reject barcode symbol noise, pure numbers/currency, or dates
+        if re.fullmatch(r"[\d\s.,\-/%\"'$()*+!=!@#]+", cand):
+            continue
+        if re.match(r"^\d{1,2}/\d{1,2}/\d{2,4}$", cand):
+            continue
+        candidates.append((by0, abs(bx_mid - ax_mid), cand))
+
+    candidates.sort(key=lambda item: (round(item[0] / max(4.0, line_h * 0.5)), item[1]))
+    seen: List[str] = []
+    for _, _, val in candidates:
+        if val not in seen:
+            seen.append(val)
+    return seen
+
+
+def _find_below_adjacent_box(label_box: Dict[str, Any], all_boxes: List[Dict[str, Any]]) -> Optional[str]:
+    """Finds the nearest table cell box positioned directly below a column header (e.g. 'แผนก / Dept.')."""
+    vals = _find_column_values_below(label_box, all_boxes)
+    return vals[0] if vals else None
 
 
 def _clean_thai_candidate_tail(candidate: str) -> str:
@@ -1995,25 +2096,22 @@ def parse_supplier_and_po(
         val = re.sub(r"\s+", " ", raw_dept).strip(" .,:;-/|()")
         # Stop before adjacent PO column headers if two table cells got merged on one line
         val = re.split(
-            r"(?i)\s+(?:requisitioner|requester|buyer|purchaser|delivery|date|payment|term|currency|page|tax\s*id|ผู้ขอซื้อ|วันที่|กำหนดส่ง|เงื่อนไข)",
+            r"(?i)\s+(?:requisitioner|requester|buyer|purchaser|delivery|date|payment|term|currency|page|tax\s*id|planned\s*order|ผู้ขอซื้อ|วันที่|กำหนดส่ง|เงื่อนไข)",
             val,
             maxsplit=1,
         )[0].strip(" .,:;-/|()")
         if not val or len(val) < 2 or len(val) > 85:
             return
         low = val.lower().strip(":.")
-        if low in (
-            "dept", "dept.", "department", "แผนก", "section", "division",
-            "date", "วันที่", "no", "no.", "page", "n/a", "-", "--",
-        ):
+        if low in _DEPT_STOP_OR_NON_VALUE_TOKENS:
             return
-        if re.fullmatch(r"[\d\s.\-/]+", val):
+        if re.fullmatch(r"[\d\s.,\-/%\"'$()*+!=!@#]+", val):
             return
         if val not in departments:
             departments.append(val)
 
-    # 5a. Spatial block inspection: handles both multiline cell blocks ("แผนก\nDept.\nฝ่ายขายในประเทศ")
-    # and stacked/adjacent table cells ("แผนก / Dept." box directly above value box).
+    # 5a. Spatial block inspection: handles stacked/adjacent table column headers ("แผนก" / "Dept.")
+    # and multiline key-value cells ("แผนก: ฝ่ายขายในประเทศ").
     for box in boxes:
         raw_box = str(box.get("text") or "").strip()
         if not raw_box:
@@ -2021,14 +2119,14 @@ def parse_supplier_and_po(
         sub_lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_box.splitlines() if ln.strip()]
         box_low = " ".join(sub_lines).lower()
         has_dept_hdr = any(
-            ln.lower().strip(":.") in ("แผนก", "dept", "dept.", "department", "แผนก / dept", "แผนก/dept")
+            ln.lower().strip(":.") in _DEPT_HEADER_TOKENS
             or re.match(r"^(?:แผนก|dept\.?|department)\s*[:：\-]", ln, re.IGNORECASE)
             for ln in sub_lines
         )
         if not has_dept_hdr and not (len(box_low) <= 28 and ("แผนก" in box_low or "dept" in box_low)):
             continue
 
-        # Check lines inside the same block right after the header
+        # Check lines inside the same block right after the header (single-box multiline / inline label)
         found_in_block = False
         for li, ln in enumerate(sub_lines):
             m_inline = re.match(r"^(?:แผนก|dept\.?|department)\s*[:：\-]\s*(.+)$", ln, re.IGNORECASE)
@@ -2036,35 +2134,41 @@ def parse_supplier_and_po(
                 _add_department(m_inline.group(1))
                 found_in_block = True
                 break
-            if ln.lower().strip(":.") in ("แผนก", "dept", "dept.", "department", "แผนก / dept", "แผนก/dept"):
+            if ln.lower().strip(":.") in _DEPT_HEADER_TOKENS:
                 for next_ln in sub_lines[li + 1 :]:
                     nlow = next_ln.lower().strip(":.")
-                    if nlow in ("dept", "dept.", "department", "แผนก"):
+                    if nlow in _DEPT_HEADER_TOKENS:
                         continue
+                    before_len = len(departments)
                     _add_department(next_ln)
-                    found_in_block = True
-                    break
+                    if len(departments) > before_len:
+                        found_in_block = True
+                        break
                 if found_in_block:
                     break
 
         if not found_in_block:
-            below_val = _find_below_adjacent_box(box, boxes)
-            if below_val:
-                _add_department(below_val)
-            else:
+            col_vals = _find_column_values_below(box, boxes)
+            if col_vals:
+                for cv in col_vals:
+                    _add_department(cv)
+            elif not _is_table_header_row_box(box, boxes):
                 right_val = _find_right_adjacent_box(box, boxes)
                 if right_val:
                     _add_department(right_val)
 
-    # 5b. Line-level fallback on raw text (for DOCX / single-column OCR without bounding boxes)
+    # 5b. Line-level fallback on raw text:
+    # Always accept explicit "แผนก: ..." / "Dept: ..." inline lines;
+    # Only use adjacent next-line lookahead when bounding boxes are unavailable (e.g. DOCX),
+    # because multi-column table reading order puts neighboring column headers (e.g. "Planned") right after "Dept."!
     for li, ln in enumerate(lines):
         m_inline = re.match(r"^(?:แผนก|dept\.?|department)\s*[:：]\s*(.+)$", ln, re.IGNORECASE)
         if m_inline:
             _add_department(m_inline.group(1))
-        elif ln.lower().strip(":.") in ("แผนก", "dept", "dept.", "department", "แผนก / dept", "แผนก/dept"):
+        elif not boxes and ln.lower().strip(":.") in _DEPT_HEADER_TOKENS:
             for look_ahead in lines[li + 1 : li + 3]:
                 llow = look_ahead.lower().strip(":.")
-                if llow in ("dept", "dept.", "department", "แผนก"):
+                if llow in _DEPT_HEADER_TOKENS:
                     continue
                 _add_department(look_ahead)
                 break
@@ -2133,6 +2237,17 @@ def _merge_local_vision_into_parsed(parsed: Dict[str, Any], vision: Dict[str, An
         em_list = parsed.setdefault("emails", [])
         if v_email not in em_list:
             em_list.append(v_email)
+
+    v_dept = repair_thai_encoding(str(vision.get("department") or "")).strip(" .,:;-/|()")
+    if (
+        v_dept
+        and 2 <= len(v_dept) <= 85
+        and v_dept.lower() not in ("none", "null", "n/a", "-", "--")
+        and v_dept.lower().strip(":.") not in _DEPT_STOP_OR_NON_VALUE_TOKENS
+    ):
+        dept_list = parsed.setdefault("departments", [])
+        if v_dept not in dept_list:
+            dept_list.append(v_dept)
 
 
 def _page_has_garbled_font(text: str) -> bool:

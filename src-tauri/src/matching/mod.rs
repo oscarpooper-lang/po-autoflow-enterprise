@@ -759,6 +759,18 @@ impl CompanyMatcher {
         (spaced, compact)
     }
 
+    /// Strips common Thai department prefixes (`แผนก`, `ฝ่าย`, `ส่วน`) for fallback core comparison.
+    fn strip_department_prefix(compact: &str) -> &str {
+        for prefix in ["แผนก", "ฝ่าย", "ส่วน"] {
+            if let Some(rest) = compact.strip_prefix(prefix) {
+                if rest.chars().count() >= 3 {
+                    return rest;
+                }
+            }
+        }
+        compact
+    }
+
     /// Matches extracted department name candidates from the Digital PO (or OCR text) against the
     /// synced Google Sheets Department CC table, returning `(matched_department_display, merged_cc_emails)`.
     /// Longest department names are checked first so e.g. `ฝ่ายขายในประเทศ` and `ฝ่ายขายต่างประเทศ`
@@ -807,6 +819,22 @@ impl CompanyMatcher {
                         dept_compact.chars().count() >= 4 && cand_compact.contains(dept_compact.as_str())
                     })
                     .map(|(e, _, _)| *e);
+            }
+
+            // Pass 2b: Unambiguous core-name equality after stripping แผนก/ฝ่าย/ส่วน
+            // (e.g. PO prints "ประกันคุณภาพ" or "MIS" while Sheet stores "แผนกประกันคุณภาพ" / "แผนก MIS")
+            if hit.is_none() {
+                let cand_core = Self::strip_department_prefix(&cand_compact);
+                if cand_core.chars().count() >= 3 {
+                    let core_matches: Vec<&DepartmentCcEntry> = sorted_depts
+                        .iter()
+                        .filter(|(_, _, dept_compact)| Self::strip_department_prefix(dept_compact) == cand_core)
+                        .map(|(e, _, _)| *e)
+                        .collect();
+                    if core_matches.len() == 1 {
+                        hit = Some(core_matches[0]);
+                    }
+                }
             }
 
             // Pass 3: High-threshold OCR typo tolerance (>=94%), guarding opposing qualifiers
