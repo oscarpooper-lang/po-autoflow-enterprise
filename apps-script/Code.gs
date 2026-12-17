@@ -1,5 +1,5 @@
 /**
- * PO AutoFlow Enterprise - Google Apps Script All-In-One Cloud Hub (v2.5.0)
+ * PO AutoFlow Enterprise - Google Apps Script All-In-One Cloud Hub (v2.6.0)
  *
  * Capabilities:
  * 1. Private Google Sheets Supplier Directory Reader (SpreadsheetApp + OAuth CSV fallback)
@@ -14,6 +14,7 @@
 const CONFIG = {
   DEFAULT_SECRET: "po-autoflow-enterprise-secret-key",
   LEGACY_DEFAULT_SECRET: "rx5ocgZ6yLfnz2HAAmLA0ouy2GRA5sKg",
+  DEFAULT_FROM_EMAIL: "procurement@qtc-energy.net",
   MAX_ATTACHMENT_SIZE_BYTES: 20 * 1024 * 1024, // 20 MB Gmail attachment threshold
 };
 
@@ -133,9 +134,10 @@ function doGet(e) {
   return ContentService.createTextOutput(JSON.stringify({
     status: "ok",
     service: "PO AutoFlow Enterprise Cloud Hub",
-    version: "2.5.0",
+    version: "2.6.0",
     authorized: authorized,
-    capabilities: ["sheets_directory", "department_cc", "drive_storage", "gmail_delivery", "cloud_hub_auth"],
+    default_from: PropertiesService.getScriptProperties().getProperty("FROM_EMAIL") || CONFIG.DEFAULT_FROM_EMAIL,
+    capabilities: ["sheets_directory", "department_cc", "custom_from_alias", "drive_storage", "gmail_delivery", "cloud_hub_auth"],
     timestamp: new Date().toISOString()
   })).setMimeType(ContentService.MimeType.JSON);
 }
@@ -240,6 +242,7 @@ function doPost(e) {
       company_name,
       recipient_email,
       cc_emails,
+      from_email,
       drive_file_id,
       idempotency_key,
       subject,
@@ -366,6 +369,19 @@ function doPost(e) {
       body: emailBody
     };
 
+    const requestedFrom = String(
+      (from_email !== undefined && from_email !== null && String(from_email).trim())
+        ? from_email
+        : (PropertiesService.getScriptProperties().getProperty("FROM_EMAIL") || CONFIG.DEFAULT_FROM_EMAIL)
+    ).trim();
+    const senderInfo = resolveSenderAlias(requestedFrom);
+    if (senderInfo.from) {
+      mailOptions.from = senderInfo.from;
+    }
+    if (senderInfo.replyTo) {
+      mailOptions.replyTo = senderInfo.replyTo;
+    }
+
     if (normalizedCc) {
       mailOptions.cc = normalizedCc;
     }
@@ -378,6 +394,7 @@ function doPost(e) {
 
     const executionId = Utilities.getUuid();
     const nowIso = new Date().toISOString();
+    const effectiveFrom = senderInfo.from || Session.getEffectiveUser().getEmail() || "";
 
     // Record idempotency record
     const resultRecord = {
@@ -386,6 +403,7 @@ function doPost(e) {
       po_number: po_number,
       recipient: normalizedRecipients,
       cc: normalizedCc || null,
+      from: effectiveFrom || null,
       timestamp: nowIso
     };
     props.setProperty("IDEMP_" + idempotency_key, JSON.stringify(resultRecord));
@@ -397,6 +415,8 @@ function doPost(e) {
       po_number: po_number,
       recipient: normalizedRecipients,
       cc: normalizedCc || null,
+      from: effectiveFrom || null,
+      sender_note: senderInfo.note || null,
       timestamp: nowIso,
       attachment_sent: attachments.length > 0
     })).setMimeType(ContentService.MimeType.JSON);
@@ -405,6 +425,42 @@ function doPost(e) {
     return jsonError("Execution error: " + error.message, 500);
   } finally {
     lock.releaseLock();
+  }
+}
+
+function resolveSenderAlias(requestedFrom) {
+  const clean = String(requestedFrom || "").trim();
+  if (!clean) {
+    return { from: "", replyTo: "", note: "" };
+  }
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!emailRegex.test(clean)) {
+    return { from: "", replyTo: "", note: "Ignored invalid from_email format: " + clean };
+  }
+  let effective = "";
+  try {
+    effective = String(Session.getEffectiveUser().getEmail() || "").trim().toLowerCase();
+  } catch (e) {
+    effective = "";
+  }
+  if (effective && clean.toLowerCase() === effective) {
+    return { from: "", replyTo: "", note: "primary_account" };
+  }
+  try {
+    const aliases = GmailApp.getAliases() || [];
+    for (let i = 0; i < aliases.length; i++) {
+      const a = String(aliases[i] || "").trim();
+      if (a.toLowerCase() === clean.toLowerCase()) {
+        return { from: a, replyTo: a, note: "alias_matched" };
+      }
+    }
+    return {
+      from: "",
+      replyTo: clean,
+      note: "Alias '" + clean + "' is not verified in Gmail 'Send mail as' aliases [" + aliases.join(", ") + "]; sent from primary account with Reply-To set."
+    };
+  } catch (err) {
+    return { from: clean, replyTo: clean, note: "alias_check_skipped" };
   }
 }
 

@@ -28,6 +28,8 @@ pub struct AppSettings {
     pub gas_auth_secret: String,
     pub email_subject_template: String,
     pub email_body_template: String,
+    #[serde(default = "default_email_from_address")]
+    pub email_from_address: String,
     #[serde(default)]
     pub email_cc_default: String,
     pub max_zip_file_mb: u64,
@@ -88,6 +90,10 @@ pub struct AppSettings {
 
 fn default_ui_language() -> String {
     "en".to_string()
+}
+
+fn default_email_from_address() -> String {
+    "procurement@qtc-energy.net".to_string()
 }
 
 fn default_true() -> bool {
@@ -185,6 +191,7 @@ impl Default for AppSettings {
             gas_auth_secret: "po-autoflow-enterprise-secret-key".to_string(),
             email_subject_template: "Purchase Order - {{PO_NUMBER}} - {{COMPANY_NAME}}".to_string(),
             email_body_template: "Dear {{COMPANY_NAME}},\n\nPlease find attached the Purchase Order documents for your reference.\n\nPO Number: {{PO_NUMBER}}\n\nPlease acknowledge receipt.\n\nBest regards,\nPO Automation System".to_string(),
+            email_from_address: default_email_from_address(),
             email_cc_default: "".to_string(),
             max_zip_file_mb: 25,
             auto_monitoring_active: false,

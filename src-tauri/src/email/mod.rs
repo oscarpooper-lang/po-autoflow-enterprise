@@ -40,6 +40,8 @@ pub struct GasDeliveryRequest {
     pub force_drive_link: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cc_emails: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_email: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<EmailAttachmentPayload>,
 }
@@ -53,6 +55,10 @@ pub struct GasDeliveryResponse {
     pub recipient: Option<String>,
     #[serde(default)]
     pub cc: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub sender_note: Option<String>,
     pub timestamp: Option<String>,
     pub duplicate_suppressed: Option<bool>,
     pub attachment_sent: Option<bool>,
@@ -240,11 +246,12 @@ impl EmailDeliveryClient {
             attachments,
             false,
             "",
+            "",
         )
         .await
     }
 
-    /// Delivers PO package with explicit attachment mode, inline attachments, Drive link enforcement, and optional CC.
+    /// Delivers PO package with explicit attachment mode, inline attachments, Drive link enforcement, optional CC, and optional custom From alias.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_po_email_with_options(
         &self,
@@ -262,6 +269,7 @@ impl EmailDeliveryClient {
         attachments: Vec<EmailAttachmentPayload>,
         force_drive_link: bool,
         cc_emails: &str,
+        from_email: &str,
     ) -> Result<GasDeliveryResponse, EmailError> {
         if gas_url.trim().is_empty() {
             return Err(EmailError::ConfigMissing(
@@ -273,6 +281,13 @@ impl EmailDeliveryClient {
             .map_err(|_| EmailError::InvalidEmail(recipient_email.to_string()))?;
         let normalized_cc = Self::normalize_cc_list(cc_emails)
             .map_err(EmailError::InvalidEmail)?;
+        let normalized_from = from_email.trim().to_string();
+        if !normalized_from.is_empty() && !Self::is_valid_single_email(&normalized_from) {
+            return Err(EmailError::InvalidEmail(format!(
+                "Invalid sender (From) email address: '{}'",
+                normalized_from
+            )));
+        }
 
         let now_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let subject = Self::format_template(subject_template, po_number, company_name, &now_str);
@@ -295,6 +310,7 @@ impl EmailDeliveryClient {
                 attachment_mode: attachment_mode.to_string(),
                 force_drive_link,
                 cc_emails: normalized_cc.clone(),
+                from_email: normalized_from.clone(),
                 attachments: attachments.clone(),
             };
 

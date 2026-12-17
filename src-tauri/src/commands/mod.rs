@@ -667,6 +667,7 @@ pub async fn send_test_email(
             Vec::new(),
             false,
             &clean_cc,
+            &settings.email_from_address,
         )
         .await
         .map_err(|e| e.to_string())?;

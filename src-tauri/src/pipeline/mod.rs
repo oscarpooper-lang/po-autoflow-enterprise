@@ -1255,6 +1255,12 @@ impl PipelineCoordinator {
                 po_number: Some(resolved_po.to_string()),
                 recipient: Some(recipient_email.to_string()),
                 cc: if clean_cc.is_empty() { None } else { Some(clean_cc.clone()) },
+                from: if settings.email_from_address.trim().is_empty() {
+                    None
+                } else {
+                    Some(settings.email_from_address.trim().to_string())
+                },
+                sender_note: Some("dry_run".to_string()),
                 timestamp: Some(chrono::Utc::now().to_rfc3339()),
                 duplicate_suppressed: Some(false),
                 attachment_sent: Some(true),
@@ -1276,6 +1282,7 @@ impl PipelineCoordinator {
                 individual_attachments,
                 any_inline_skipped,
                 &clean_cc,
+                &settings.email_from_address,
             ).await
         };
 

@@ -2273,6 +2273,26 @@ export const Settings: React.FC<SettingsProps> = ({
 
               <div>
                 <label className="text-zinc-300 font-semibold block mb-1">
+                  {tx(lang, 'Sender Email / "Send Mail As" Alias:', 'อีเมลผู้ส่ง (Gmail "Send mail as" Alias):')}
+                </label>
+                <input
+                  type="email"
+                  value={formData.email_from_address ?? 'procurement@qtc-energy.net'}
+                  onChange={(e) => handleChange('email_from_address', e.target.value)}
+                  placeholder="procurement@qtc-energy.net"
+                  className="w-full bg-zinc-800 border border-zinc-700 text-zinc-200 rounded-lg px-3 py-2 font-mono"
+                />
+                <p className="text-[11px] text-zinc-500 mt-1">
+                  {tx(
+                    lang,
+                    'Uses this verified Gmail "Send mail as" alias when dispatching PO emails via Apps Script (Code.gs v2.6.0+).',
+                    'ใช้อีเมลนามแฝง (Send mail as) ที่ยืนยันใน Gmail นี้เป็นผู้ส่งอีเมลใบสั่งซื้อผ่าน Apps Script (ต้องอัปเดต Code.gs v2.6.0+)'
+                  )}
+                </p>
+              </div>
+
+              <div>
+                <label className="text-zinc-300 font-semibold block mb-1">
                   {tx(lang, 'Default CC Emails (Optional, comma-separated):', 'อีเมล CC เริ่มต้น (ไม่บังคับ คั่นหลายอีเมลด้วยเครื่องหมาย ,):')}
                 </label>
                 <input

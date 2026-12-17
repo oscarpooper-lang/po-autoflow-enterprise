@@ -182,6 +182,7 @@ export const defaultSettings: AppSettings = {
   gas_auth_secret: 'po-autoflow-enterprise-secret-key',
   email_subject_template: 'Purchase Order - {{PO_NUMBER}} - {{COMPANY_NAME}}',
   email_body_template: 'Dear {{COMPANY_NAME}},\n\nPlease find attached the Purchase Order documents for your reference.\n\nPO Number: {{PO_NUMBER}}\n\nPlease acknowledge receipt.\n\nBest regards,\nPO Automation System',
+  email_from_address: 'procurement@qtc-energy.net',
   email_cc_default: '',
   max_zip_file_mb: 25,
   auto_monitoring_active: false,
